@@ -1,4 +1,6 @@
 # ~/.config/nas/config  — chmod 600
+# Used by both nas-mount.sh (AFP) and nas-mount-smb.sh (SMB1): the Time Capsule
+# accepts the same user and password over either protocol.
 AFP_HOST="192.168.0.10"
 AFP_USER="your-user"
 AFP_PASS="your-password"

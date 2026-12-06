@@ -32,6 +32,7 @@
 | Script | What it does |
 | :-- | :-- |
 | **`nas-mount.sh`** | Mounts Time Capsule shares over AFP (`afpfs-ng`). Detects and clears dead mounts left by a crashed daemon, caps the daemon's fd limit so it can't blow up mid-backup. |
+| **`nas-mount-smb.sh`** | Mounts the same shares over SMB1 (`cifs`) instead of AFP. Roughly 20x faster and survives a long restic run — see [SMB instead of AFP](#smb-instead-of-afp). Needs `sudo`. |
 | **`nas-backup.sh`** | `restic` snapshot of `$HOME` with a sane exclude list, plus a copy of your pacman/AUR package lists. Watchdog aborts fast if the AFP daemon dies. Interactive menu or subcommands. |
 | **`pkg-restore.sh`** | Rebuilds a fresh Arch install from the saved lists. Skips packages that left the repos, installs AUR packages one by one so a single broken PKGBUILD can't stop the rest. |
 
@@ -47,9 +48,11 @@ $EDITOR ~/.config/nas/config
 **Dependencies**
 
 ```bash
-sudo pacman -S restic jq
+sudo pacman -S restic jq cifs-utils
 yay -S afpfs-ng
 ```
+
+`cifs-utils` is only needed for `nas-mount-smb.sh`; `afpfs-ng` only for `nas-mount.sh`.
 
 ## ⚙️ Config
 
@@ -64,6 +67,8 @@ NAS_BASE="$HOME/nas"
 
 The restic password lives in `~/.config/restic/password` and is created on the first backup.
 
+`nas-mount-smb.sh` reads this same file — the `AFP_*` names are historic.
+
 ## 🧭 Usage
 
 ### `nas-mount.sh`
@@ -75,6 +80,23 @@ nas-mount.sh mount  drive    mount by name, number, or 'all'
 nas-mount.sh umount all
 nas-mount.sh clean           clear dead mounts
 ```
+
+### `nas-mount-smb.sh`
+
+The same two shares over SMB1, for when AFP is too slow or keeps dying. Reads
+the same `~/.config/nas/config`, so there is nothing new to configure. Mounts
+`drive` and `ByteMe6`, clears a dead AFP mount first, and tries `sec=ntlm`,
+`ntlmssp`, `ntlmv2` until the Time Capsule accepts one.
+
+```text
+sudo nas-mount-smb.sh mount    mount both shares over cifs
+sudo nas-mount-smb.sh umount
+nas-mount-smb.sh status        works as a normal user
+```
+
+`sudo` is required because `mount.cifs` refuses unprivileged mounts unless
+there is an `/etc/fstab` entry. Files are still owned by you (`uid`/`gid` of
+the invoking user, mode `0777`), so `nas-backup.sh` needs no changes.
 
 ### `nas-backup.sh`
 
@@ -107,6 +129,25 @@ nas-mount.sh mount drive     # 1. reach the NAS
 pkg-restore.sh               # 2. get your packages back
 nas-backup.sh restore        # 3. get your files back
 ```
+
+## 🔌 SMB instead of AFP
+
+`afpfs-ng` 0.8.2 is single-threaded and does not cope with restic's write
+pattern (many small files, create + rename, a lock refresh every five minutes).
+Measured on the same Time Capsule over the same Wi-Fi link:
+
+| Path | Throughput | Behaviour |
+| :-- | --: | :-- |
+| AFP via `afpfs-ng` | ~225 KiB/s | daemon dies under a long run; one 8 MiB write was enough to wedge the mount |
+| SMB1 via kernel `cifs` | one order of magnitude faster | kernel retries on its own, mount survives |
+
+So: mount with `nas-mount-smb.sh` when it matters, keep AFP as the fallback for
+short operations. The backup script notices which one is in use — the `afpfsd`
+watchdog only runs for AFP, where a missing daemon really does mean a dead
+mount.
+
+**Ethernet beats Wi-Fi here too.** A Time Capsule on 802.11n is the bottleneck
+long before the disk is.
 
 ## 🛡️ Design notes
 
