@@ -144,6 +144,7 @@ readonly EXCLUDES=(
     --exclude "node_modules"
     --exclude "__pycache__"
     --exclude "*.pyc"
+    --exclude "$HOME/.dotnet"
 
     # rootless docker: overlayfs layers and images. Reinstallable from a
     # registry, and the subdirectories are root-owned, so restic cannot read
@@ -157,16 +158,62 @@ readonly EXCLUDES=(
     # the NAS itself, so the backup does not contain the backup
     --exclude "$NAS_BASE"
 
+        # browser caches
+    --exclude "$HOME/.config/chromium/*/Cache"
+    --exclude "$HOME/.config/chromium/*/Code Cache"
+    --exclude "$HOME/.config/google-chrome/*/Cache"
+    --exclude "$HOME/.mozilla/firefox/*/cache2"
+
+    # Discord / Vesktop caches
+    --exclude "$HOME/.config/discord/Cache"
+    --exclude "$HOME/.config/discord/Code Cache"
+    --exclude "$HOME/.config/discord/GPUCache"
+    --exclude "$HOME/.config/vesktop/sessionData/Cache"
+
+    # IDE caches
+    --exclude "$HOME/.config/Code/Cache"
+    --exclude "$HOME/.config/Code/CachedData"
+    --exclude "$HOME/.config/JetBrains"
+
+    # build caches
+    --exclude "$HOME/.npm"
+    --exclude "$HOME/.yarn/cache"
+    --exclude "$HOME/.pnpm-store"
+    --exclude "$HOME/.cargo/git"
+    --exclude "$HOME/.gradle/caches"
+    --exclude "$HOME/.local/share/pnpm/store"
+
+    # Python
+    --exclude ".pytest_cache"
+    --exclude ".mypy_cache"
+    --exclude ".ruff_cache"
+    --exclude ".tox"
+    --exclude ".venv"
+
+    # temporary
+    --exclude "*.tmp"
+    --exclude "*.temp"
+    --exclude "*.log"
+
     # AI tools and models
     --exclude "$HOME/stable-diffusion-webui-forge"
     --exclude "$HOME/.ollama/models"
-
+    --exclude "$HOME/models"
 )
 
 # --- preconditions -----------------------------------------------------------
 
 ensure_mounted() {
-    mountpoint -q "$DRIVE_MP" && return 0
+    if mountpoint -q "$DRIVE_MP"; then
+        # AFP is not just slow, it wedges: a single 8 MiB write was enough to
+        # make every operation hang until the mount was lazily detached. Say so
+        # rather than letting a run die two hours in.
+        if [[ $(findmnt -no FSTYPE "$DRIVE_MP" 2>/dev/null) == fuse.* ]]; then
+            info "warning: AFP mount, expect ~0.2 MB/s and random daemon deaths"
+            info "  faster and stable: sudo ${MOUNTER%/*}/nas-mount-smb.sh mount"
+        fi
+        return 0
+    fi
 
     info "NAS not mounted, mounting"
     [[ -x "$MOUNTER" ]] || die "$MOUNTER not found, mount the drive share yourself"
@@ -243,35 +290,48 @@ cmd_backup() {
     # I/O to detect. Two consecutive misses are required so that a daemon restart
     # racing with a check is not fatal. 9>&- keeps the watchdog off this script's
     # lock, which afpfsd would otherwise inherit and hold forever.
-    local rc=0 restic_pid watchdog_pid
-    restic backup "$HOME" "${EXCLUDES[@]}" --tag arch --verbose &
+    # The watchdog below only makes sense while the share is served by afpfsd.
+    # With the same shares mounted over SMB (cifs) there is no afpfsd to watch,
+    # and a watchdog looking for one would abort a perfectly healthy backup.
+    local rc=0 restic_pid watchdog_pid mountfs
+    mountfs=$(findmnt -no FSTYPE "$DRIVE_MP" 2>/dev/null || true)
+    # 128 MiB packs instead of the 16 MiB default. afpfs-ng is single-threaded and
+    # touches every pack several times (create, write, rename, lock), so the number
+    # of round trips is what kills the run: 8x larger packs mean 8x fewer of them.
+    # Nothing is lost if a run is interrupted - the pack is simply discarded and
+    # the data is rewritten next time.
+    restic backup "$HOME" "${EXCLUDES[@]}" --pack-size 128 --tag arch --verbose &
     restic_pid=$!
 
-    (
-        misses=0
-        while kill -0 "$restic_pid" 2>/dev/null; do
-            sleep 15
+    if [[ $mountfs == fuse.* ]]; then
+        (
+            misses=0
+            while kill -0 "$restic_pid" 2>/dev/null; do
+                sleep 15
 
-            if pgrep -x afpfsd >/dev/null; then
-                misses=0
-                continue
-            fi
+                if pgrep -x afpfsd >/dev/null; then
+                    misses=0
+                    continue
+                fi
 
-            misses=$((misses + 1))
-            ((misses >= 2)) || continue
+                misses=$((misses + 1))
+                ((misses >= 2)) || continue
 
-            err "the afpfs daemon died, aborting the backup"
-            kill -TERM "$restic_pid" 2>/dev/null || true
-            sleep 5
-            kill -KILL "$restic_pid" 2>/dev/null || true
-            exit 0
-        done
-    ) 9>&- &
-    watchdog_pid=$!
+                err "the afpfs daemon died, aborting the backup"
+                kill -TERM "$restic_pid" 2>/dev/null || true
+                sleep 5
+                kill -KILL "$restic_pid" 2>/dev/null || true
+                exit 0
+            done
+        ) 9>&- &
+        watchdog_pid=$!
+    fi
 
     wait "$restic_pid" || rc=$?
-    kill "$watchdog_pid" 2>/dev/null || true
-    wait "$watchdog_pid" 2>/dev/null || true
+    if [[ -n ${watchdog_pid:-} ]]; then
+        kill "$watchdog_pid" 2>/dev/null || true
+        wait "$watchdog_pid" 2>/dev/null || true
+    fi
 
     case $rc in
         0) info "backup complete" ;;
