@@ -85,8 +85,12 @@ nas-mount.sh clean           clear dead mounts
 
 The same two shares over SMB1, for when AFP is too slow or keeps dying. Reads
 the same `~/.config/nas/config`, so there is nothing new to configure. Mounts
-`drive` and `ByteMe6`, clears a dead AFP mount first, and tries `sec=ntlm`,
-`ntlmssp`, `ntlmv2` until the Time Capsule accepts one.
+`drive` and `ByteMe6`, clears a dead AFP mount first, and tries `sec=ntlmsspi`,
+`ntlmssp`, `ntlmv2`, `ntlm` (override with `SMB_SECS=...`) until the Time
+Capsule accepts one. `ntlmsspi` is the raw, non-SPNEGO NTLMSSP mode that old
+Time Capsule SMB1 servers need; kernels that still ship `sec=ntlm` are the only
+ones where the older flavor works at all. If the kernel log reports
+`bad security option: ...`, that flavor has been dropped by the running kernel.
 
 ```text
 sudo nas-mount-smb.sh mount    mount both shares over cifs

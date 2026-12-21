@@ -78,7 +78,7 @@ mount_share() {
     fusermount -uz "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
 
     err=$(mktemp)
-    for sec in ntlm ntlmssp ntlmv2; do
+    for sec in ${SMB_SECS:-ntlmsspi ntlmssp ntlmv2 ntlm}; do
         if mount -t cifs "//$AFP_HOST/$share" "$mp" \
             -o "$BASE_OPTS,sec=$sec,credentials=$CREDS" 2>"$err"; then
             printf '%s: mounted via cifs (sec=%s) on %s\n' \
@@ -90,6 +90,13 @@ mount_share() {
 
     printf '%s: cifs mount failed, last error:\n' "$share" >&2
     sed 's/^/  /' "$err" >&2
+    cat >&2 <<'HINT'
+  If the kernel log says "bad security option", the running kernel has dropped
+  that sec= flavor; if it says NT_STATUS_LOGON_FAILURE for every flavor, check
+  the credentials. sec=ntlmsspi is the raw (non-SPNEGO) NTLMSSP mode that old
+  Time Capsule SMB1 servers need; modern kernels removed sec=ntlm entirely.
+  Override the order with SMB_SECS="ntlmssp ntlmv2" if needed.
+HINT
     rm -f "$err"
     return 1
 }
