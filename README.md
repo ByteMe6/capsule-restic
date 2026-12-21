@@ -33,7 +33,7 @@
 | :-- | :-- |
 | **`nas-mount.sh`** | Mounts Time Capsule shares over AFP (`afpfs-ng`). Detects and clears dead mounts left by a crashed daemon, caps the daemon's fd limit so it can't blow up mid-backup. |
 | **`nas-mount-smb.sh`** | Mounts the same shares over SMB1 (`cifs`) instead of AFP. Roughly 20x faster and survives a long restic run — see [SMB instead of AFP](#smb-instead-of-afp). Needs `sudo`. |
-| **`nas-backup.sh`** | `restic` snapshot of `$HOME` with a sane exclude list, plus a copy of your pacman/AUR package lists. Watchdog aborts fast if the AFP daemon dies. Interactive menu or subcommands. |
+| **`nas-backup.sh`** | `restic` snapshot of `$HOME` with a sane exclude list, plus a copy of your pacman/AUR package lists. Watchdog aborts if the AFP daemon dies or the mount stops answering. Interactive menu or subcommands. |
 | **`pkg-restore.sh`** | Rebuilds a fresh Arch install from the saved lists. Skips packages that left the repos, installs AUR packages one by one so a single broken PKGBUILD can't stop the rest. |
 
 ## 🚀 Install
@@ -142,9 +142,17 @@ Measured on the same Time Capsule over the same Wi-Fi link:
 | SMB1 via kernel `cifs` | one order of magnitude faster | kernel retries on its own, mount survives |
 
 So: mount with `nas-mount-smb.sh` when it matters, keep AFP as the fallback for
-short operations. The backup script notices which one is in use — the `afpfsd`
-watchdog only runs for AFP, where a missing daemon really does mean a dead
-mount.
+short operations.
+
+`nas-backup.sh` no longer trusts the mount to answer just because it is listed
+in `/proc/mounts`: before starting, and every 30 s during a backup, it probes
+the mount with a hard timeout (`timeout 20 stat`). A missing `afpfsd` aborts at
+once; a mount that stops answering aborts after three probes in a row (the
+`MOUNT_STALL_LIMIT` / `MOUNT_PROBE_TIMEOUT` knobs). A wedged AFP mount is
+cleared and the script refuses to start, telling you to remount over SMB
+instead of hanging on restic's first open. All helpers that need to know
+whether a path is mounted read `/proc/self/mounts` directly — `mountpoint(1)`
+stats the path and blocks forever on a wedged FUSE mount.
 
 **Ethernet beats Wi-Fi here too.** A Time Capsule on 802.11n is the bottleneck
 long before the disk is.

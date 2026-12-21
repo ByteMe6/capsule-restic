@@ -27,7 +27,7 @@ RUN_AS=${SUDO_USER:-$(id -un)}
 
 die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 
-((EUID == 0)) || die "run me as root: sudo $0 ${1:-mount}"
+require_root() { ((EUID == 0)) || die "run me as root: sudo $0 ${1:-mount}"; }
 
 USER_HOME=$(getent passwd "$RUN_AS" | cut -d: -f6)
 [[ -n $USER_HOME ]] || die "cannot resolve home directory for $RUN_AS"
@@ -52,7 +52,17 @@ SHARE_ORDER=(drive ByteMe6)
 # plain read/write. file_mode/dir_mode 0777 match what the AFP mount exposed.
 BASE_OPTS="uid=$UID_N,gid=$GID_N,file_mode=0777,dir_mode=0777,iocharset=utf8,nounix,vers=1.0"
 
-mounted_fs() { findmnt -no FSTYPE --target "$1" 2>/dev/null || true; }
+# FSTYPE / SOURCE of the mount at $1, or empty if it is not a mount point.
+# Reads /proc/self/mounts instead of findmnt/mountpoint: those resolve the path
+# with stat(), which blocks forever on the wedged FUSE mount this script is
+# often run to replace.
+mounted_fs() {
+    awk -v mp="$1" '{ gsub(/\\040/, " ", $2) } $2 == mp { print $3; exit }' /proc/self/mounts
+}
+
+mount_source() {
+    awk -v mp="$1" '{ gsub(/\\040/, " ", $2) } $2 == mp { print $1; exit }' /proc/self/mounts
+}
 
 mount_share() {
     local share=$1 mp=${SHARES[$1]} sec err
@@ -106,7 +116,7 @@ status() {
         mp=${SHARES[$share]}
         fs=$(mounted_fs "$mp")
         if [[ $fs == cifs ]]; then
-            src=$(findmnt -no SOURCE --target "$mp")
+            src=$(mount_source "$mp")
             printf '  %-8s mounted  %s  %s\n' "$share" "$src" "${mp#"$USER_HOME"/}"
         elif [[ -n $fs ]]; then
             printf '  %-8s %s (not SMB)  %s\n' "$share" "$fs" "${mp#"$USER_HOME"/}"
@@ -123,6 +133,7 @@ printf 'username=%s\npassword=%s\n' "$AFP_USER" "$AFP_PASS" >"$CREDS"
 
 case ${1:-status} in
     mount)
+        require_root mount
         rc=0
         for share in "${SHARE_ORDER[@]}"; do
             mount_share "$share" || rc=1
@@ -130,7 +141,10 @@ case ${1:-status} in
         status
         exit "$rc"
         ;;
-    umount) for share in "${SHARE_ORDER[@]}"; do umount_share "$share" || true; done ;;
+    umount)
+        require_root umount
+        for share in "${SHARE_ORDER[@]}"; do umount_share "$share" || true; done
+        ;;
     status) status ;;
     -h|--help|help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//' ;;
     *) die "unknown command: $1 (mount|umount|status)" ;;

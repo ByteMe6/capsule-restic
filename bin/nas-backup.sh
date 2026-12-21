@@ -203,12 +203,72 @@ readonly EXCLUDES=(
 
 # --- preconditions -----------------------------------------------------------
 
+# A wedged mount is not a slow one. afpfsd can sit on a single request forever
+# (the process is alive, the TCP session is up, the kernel never times out a
+# FUSE request) while every other call blocks behind it - restic then hangs on
+# its very first open without printing anything. The only way to tell is a hard
+# timeout on a cheap operation, so a probe gets MOUNT_PROBE_TIMEOUT seconds.
+# Both knobs are overridable for slow links and for testing.
+readonly MOUNT_PROBE_TIMEOUT=${MOUNT_PROBE_TIMEOUT:-20}
+readonly MOUNT_STALL_LIMIT=${MOUNT_STALL_LIMIT:-3}
+
+# True only if the mount answers a stat() within the timeout. timeout(1) exits
+# 124 when the call is still blocked, which is the wedged-mount case.
+mount_answers() {
+    timeout "$MOUNT_PROBE_TIMEOUT" stat -c %i "$DRIVE_MP" >/dev/null 2>&1
+}
+
+# True if $1 is a mount point according to /proc/self/mounts. Never touches the
+# filesystem: mountpoint(1) stats the path, so on a wedged FUSE mount it blocks
+# in the kernel forever - the very hang it is supposed to help diagnose.
+is_mounted() {
+    awk -v mp="$1" '{ gsub(/\\040/, " ", $2) } $2 == mp { found = 1 } END { exit !found }' \
+        /proc/self/mounts
+}
+
+# FSTYPE of the mount at $1 (empty if it is not a mount point). Read from
+# /proc/self/mounts for the same reason as is_mounted: findmnt --target stats
+# the path and would hang on the very mount being inspected.
+mount_fstype() {
+    awk -v mp="$1" '{ gsub(/\\040/, " ", $2) } $2 == mp { print $3; exit }' /proc/self/mounts
+}
+
+# Clear a FUSE mount that is listed in /proc but no longer answering. Lazy
+# unmount detaches it immediately even with requests stuck in the kernel; the
+# daemon is dead weight at that point and would only interfere with a remount.
+clear_dead_mount() {
+    local mp=$1 attempt
+    fusermount -uz "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+    pkill -x afpfsd 2>/dev/null || true
+    for attempt in $(seq 1 10); do
+        is_mounted "$mp" || return 0
+        sleep 0.2
+    done
+    return 0
+}
+
 ensure_mounted() {
-    if mountpoint -q "$DRIVE_MP"; then
+    local fs
+
+    if is_mounted "$DRIVE_MP"; then
+        fs=$(mount_fstype "$DRIVE_MP")
+
+        if ! mount_answers; then
+            # Listed in /proc but not answering: starting a backup would hang on
+            # the first restic call. For AFP there is nothing to save - remounting
+            # AFP just wedges again, so send the user to SMB instead.
+            if [[ $fs == fuse.* ]]; then
+                info "mount $(tilde "$DRIVE_MP") is not answering, clearing it"
+                clear_dead_mount "$DRIVE_MP"
+                die "the AFP mount was wedged; remount over SMB and retry: sudo ${MOUNTER%/*}/nas-mount-smb.sh mount"
+            fi
+            die "$(tilde "$DRIVE_MP") did not answer within ${MOUNT_PROBE_TIMEOUT}s, not starting a backup"
+        fi
+
         # AFP is not just slow, it wedges: a single 8 MiB write was enough to
         # make every operation hang until the mount was lazily detached. Say so
         # rather than letting a run die two hours in.
-        if [[ $(findmnt -no FSTYPE "$DRIVE_MP" 2>/dev/null) == fuse.* ]]; then
+        if [[ $fs == fuse.* ]]; then
             info "warning: AFP mount, expect ~0.2 MB/s and random daemon deaths"
             info "  faster and stable: sudo ${MOUNTER%/*}/nas-mount-smb.sh mount"
         fi
@@ -223,7 +283,11 @@ ensure_mounted() {
     # holding fd 9 keeps this script's flock for as long as it lives - which made
     # every later run abort with "another nas-backup.sh is already running".
     "$MOUNTER" mount drive 9>&- || die "could not mount the NAS"
-    mountpoint -q "$DRIVE_MP" || die "NAS still not mounted"
+    is_mounted "$DRIVE_MP" || die "NAS still not mounted"
+    mount_answers || {
+        clear_dead_mount "$DRIVE_MP"
+        die "NAS mounted but does not answer within ${MOUNT_PROBE_TIMEOUT}s (try sudo ${MOUNTER%/*}/nas-mount-smb.sh mount)"
+    }
 }
 
 ensure_repo() {
@@ -278,23 +342,26 @@ cmd_backup() {
 
     info "starting backup"
 
-    # The mount can vanish mid-run when afpfsd crashes. restic reacts by retrying
-    # against a dead endpoint with exponential backoff, which burns the better part
-    # of an hour printing "transport endpoint is not connected" before giving up.
-    # This watchdog turns that into an immediate failure.
+    # The mount can die mid-run in two ways, and restic survives neither:
     #
-    # It watches the daemon process, not the mount point. Probing the mount means a
-    # stat() through the same single-threaded daemon the backup is saturating, which
-    # can stall or fail spuriously - a health check that aborts healthy backups is
-    # worse than none. A missing daemon, by contrast, is unambiguous and costs no
-    # I/O to detect. Two consecutive misses are required so that a daemon restart
-    # racing with a check is not fatal. 9>&- keeps the watchdog off this script's
-    # lock, which afpfsd would otherwise inherit and hold forever.
-    # The watchdog below only makes sense while the share is served by afpfsd.
-    # With the same shares mounted over SMB (cifs) there is no afpfsd to watch,
-    # and a watchdog looking for one would abort a perfectly healthy backup.
+    #   - afpfsd crashes: every call returns "Transport endpoint is not connected"
+    #     and restic retries with exponential backoff for the better part of an
+    #     hour;
+    #   - afpfsd stays alive but wedges on one request: restic's call blocks in
+    #     the kernel, no error is ever returned, and it waits forever.
+    #
+    # The first is detected by watching the daemon process. The second cannot be
+    # detected that way - the process is alive - so the mount itself is probed
+    # with a hard timeout. Every probe of a healthy-but-busy FUSE mount queues
+    # behind the operation in progress, so a single miss means nothing; only
+    # MOUNT_STALL_LIMIT consecutive failures (MOUNT_PROBE_TIMEOUT seconds each)
+    # abort the run. 9>&- keeps the watchdog off this script's lock, which afpfsd
+    # would otherwise inherit and hold forever.
+    #
+    # The afpfsd check only applies while the share is served by afpfsd. Over SMB
+    # (cifs) there is no daemon to watch, and only the mount probe runs.
     local rc=0 restic_pid watchdog_pid mountfs
-    mountfs=$(findmnt -no FSTYPE "$DRIVE_MP" 2>/dev/null || true)
+    mountfs=$(mount_fstype "$DRIVE_MP")
     # 128 MiB packs instead of the 16 MiB default. afpfs-ng is single-threaded and
     # touches every pack several times (create, write, rename, lock), so the number
     # of round trips is what kills the run: 8x larger packs mean 8x fewer of them.
@@ -303,35 +370,43 @@ cmd_backup() {
     restic backup "$HOME" "${EXCLUDES[@]}" --pack-size 128 --tag arch --verbose &
     restic_pid=$!
 
-    if [[ $mountfs == fuse.* ]]; then
-        (
-            misses=0
-            while kill -0 "$restic_pid" 2>/dev/null; do
-                sleep 15
+    (
+        misses=0
+        while kill -0 "$restic_pid" 2>/dev/null; do
+            sleep 30
 
-                if pgrep -x afpfsd >/dev/null; then
-                    misses=0
-                    continue
-                fi
-
-                misses=$((misses + 1))
-                ((misses >= 2)) || continue
-
+            if [[ $mountfs == fuse.* ]] && ! pgrep -x afpfsd >/dev/null; then
                 err "the afpfs daemon died, aborting the backup"
-                kill -TERM "$restic_pid" 2>/dev/null || true
-                sleep 5
-                kill -KILL "$restic_pid" 2>/dev/null || true
-                exit 0
-            done
-        ) 9>&- &
-        watchdog_pid=$!
-    fi
+                break
+            fi
+
+            if mount_answers; then
+                misses=0
+                continue
+            fi
+
+            misses=$((misses + 1))
+            info "NAS mount did not answer ($misses/$MOUNT_STALL_LIMIT)"
+            ((misses >= MOUNT_STALL_LIMIT)) || continue
+
+            err "the NAS mount stopped answering, aborting the backup"
+            break
+        done
+
+        # A clean exit means restic finished on its own; only signal it if the
+        # watchdog is breaking out early.
+        kill -0 "$restic_pid" 2>/dev/null || exit 0
+
+        kill -TERM "$restic_pid" 2>/dev/null || true
+        sleep 5
+        kill -KILL "$restic_pid" 2>/dev/null || true
+        exit 0
+    ) 9>&- &
+    watchdog_pid=$!
 
     wait "$restic_pid" || rc=$?
-    if [[ -n ${watchdog_pid:-} ]]; then
-        kill "$watchdog_pid" 2>/dev/null || true
-        wait "$watchdog_pid" 2>/dev/null || true
-    fi
+    kill "$watchdog_pid" 2>/dev/null || true
+    wait "$watchdog_pid" 2>/dev/null || true
 
     case $rc in
         0) info "backup complete" ;;

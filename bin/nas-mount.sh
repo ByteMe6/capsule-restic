@@ -153,11 +153,25 @@ current_mount_of() {
     return 1
 }
 
+# True if $1 is a mount point according to /proc/self/mounts, without touching
+# the filesystem. mountpoint(1) stats the path, so on a wedged FUSE mount it
+# blocks in the kernel forever - exactly when status and umount need to report
+# the problem instead of hanging with it.
+is_mountpoint() {
+    awk -v mp="$1" '{ gsub(/\\040/, " ", $2) } $2 == mp { found = 1 } END { exit !found }' \
+        /proc/self/mounts
+}
+
+# How long mount_afp may take before it is considered hung. It talks to the Time
+# Capsule over AFP and has no timeout of its own; a stalled handshake would
+# otherwise hang mount/backup before the mount even exists to be probed.
+readonly MOUNT_TIMEOUT=${MOUNT_TIMEOUT:-120}
+
 mount_share() {
     local share=$1 mp attempt elsewhere
     mp=$(mount_point_of "$share") || return 1
 
-    if mountpoint -q "$mp"; then
+    if is_mountpoint "$mp"; then
         info "$share already mounted on $(tilde "$mp")"
         return 0
     fi
@@ -209,9 +223,14 @@ mount_share() {
     # taking every mount down with it. Capping the daemon at 1024 makes that
     # impossible: a single operation fails with EMFILE instead of the whole mount
     # disappearing mid-write.
-    if ! (ulimit -n 1024 &&
-        exec mount_afp "afp://${AFP_USER}:${AFP_PASS}@${AFP_HOST}/${share}" "$mp") \
-        >>"$LOGFILE" 2>&1; then
+    local mount_rc=0
+    (ulimit -n 1024 &&
+        exec timeout "$MOUNT_TIMEOUT" mount_afp "afp://${AFP_USER}:${AFP_PASS}@${AFP_HOST}/${share}" "$mp") \
+        >>"$LOGFILE" 2>&1 || mount_rc=$?
+    if ((mount_rc == 124)); then
+        err "mount_afp timed out after ${MOUNT_TIMEOUT}s for $share"
+        return 1
+    elif ((mount_rc != 0)); then
         err "mount_afp failed for $share, from $(tilde "$LOGFILE"):"
         tail -c "+$((log_offset + 1))" "$LOGFILE" | sed '/^$/d; s/^/  /' >&2
         return 1
@@ -219,7 +238,7 @@ mount_share() {
 
     # mount_afp forks into the background, so wait for FUSE to come up.
     for attempt in $(seq 1 10); do
-        if mountpoint -q "$mp"; then
+        if is_mountpoint "$mp"; then
             info "$share mounted"
             return 0
         fi
@@ -237,7 +256,7 @@ any_stale_mounts() {
     local share path
     for share in "${SHARE_ORDER[@]}"; do
         path=$(current_mount_of "$share") || continue
-        mountpoint -q "$path" || return 0
+        is_mountpoint "$path" || return 0
     done
     return 1
 }
@@ -261,7 +280,7 @@ clear_stale_mounts() {
 
     for share in "${SHARE_ORDER[@]}"; do
         path=$(current_mount_of "$share") || continue
-        mountpoint -q "$path" && continue
+        is_mountpoint "$path" && continue
 
         info "$share went down with the shared daemon, cleared $(tilde "$path")"
         release "$path" || true
@@ -277,7 +296,7 @@ umount_share() {
     local share=$1 quiet=${2:-} mp path other others=()
     mp=$(mount_point_of "$share") || return 1
 
-    if ! mountpoint -q "$mp"; then
+    if ! is_mountpoint "$mp"; then
         # Either genuinely not mounted, or a corpse left behind by a dead daemon.
         if path=$(current_mount_of "$share"); then
             info "$share on $(tilde "$path") is dead, clearing it"
@@ -290,7 +309,7 @@ umount_share() {
 
     for other in "${SHARE_ORDER[@]}"; do
         [[ $other == "$share" ]] && continue
-        mountpoint -q "${SHARES[$other]}" && others+=("$other")
+        is_mountpoint "${SHARES[$other]}" && others+=("$other")
     done
 
     if ((${#others[@]} > 0)) && [[ $quiet != quiet ]]; then
@@ -317,7 +336,7 @@ print_status() {
     for share in "${SHARE_ORDER[@]}"; do
         mp=${SHARES[$share]}
 
-        if mountpoint -q "$mp"; then
+        if is_mountpoint "$mp"; then
             state=mounted
             path=$mp
         elif path=$(current_mount_of "$share"); then
