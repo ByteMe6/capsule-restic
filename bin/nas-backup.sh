@@ -239,7 +239,10 @@ mount_fstype() {
 clear_dead_mount() {
     local mp=$1 attempt
     fusermount -uz "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
-    pkill -x afpfsd 2>/dev/null || true
+    # SIGKILL, not the default SIGTERM: afpfsd handles SIGTERM by trying to tear
+    # the AFP session down cleanly, which blocks forever on the wedged socket,
+    # so the daemon survives a polite kill and keeps the next mount hostage.
+    pkill -KILL -x afpfsd 2>/dev/null || true
     for attempt in $(seq 1 10); do
         is_mounted "$mp" || return 0
         sleep 0.2
